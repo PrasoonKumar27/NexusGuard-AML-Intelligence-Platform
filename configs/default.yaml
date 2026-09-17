@@ -1,0 +1,24 @@
+data:
+  dataset_path: './data'
+  train_timesteps: [1, 25]
+  test_timesteps: [26, 43]
+  num_features: 166
+
+model:
+  type: 'gat'  # mlp, gcn, gat
+  hidden_dim: 128
+  num_heads: 8
+  dropout: 0.5
+  learning_rate: 0.001
+  weight_decay: 0.0005
+  epochs: 200
+  early_stopping_patience: 20
+
+risk:
+  rci_alpha: 0.6
+  rci_iterations: 3
+  community_risk_threshold: 0.4
+
+api:
+  host: '0.0.0.0'
+  port: 8000

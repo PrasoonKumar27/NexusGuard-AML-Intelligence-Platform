@@ -1,0 +1,34 @@
+name: nexusguard
+channels:
+  - pyg
+  - pytorch
+  - conda-forge
+  - defaults
+
+dependencies:
+  - python=3.10
+  - pytorch::pytorch-cpu
+  - pyg::pyg
+  - pyg::torch-scatter
+  - pyg::torch-sparse
+  - pyg::torch-cluster
+  - pyg::torch-spline-conv
+  - networkx
+  - matplotlib
+  - seaborn
+  - pandas
+  - numpy
+  - scikit-learn
+  - python-louvain
+  - pyvis
+  - community
+  - spacy
+  - jupyter
+  - ipykernel
+  - pyyaml
+  - tqdm
+  - pip
+  - pip:
+      - fastapi>=0.100
+      - uvicorn[standard]>=0.23
+      - streamlit>=1.28
