@@ -22,9 +22,16 @@ from pydantic import BaseModel, Field
 
 from nexusguard.data.loader import EllipticDataset
 from nexusguard.data.preprocessing import create_temporal_masks, normalize_features
+from nexusguard.explain.sar import (
+    extract_top_anomalous_features,
+    generate_sar_report,
+    render_sar_markdown,
+)
 from nexusguard.models.gat import FraudGAT
+from nexusguard.risk.drift import compute_feature_drift_report
 from nexusguard.risk.rci import RiskContagionIndex
 from nexusguard.risk.community import CommunityDetector
+from nexusguard.utils.feedback import FeedbackStore, VALID_DISPOSITIONS
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +105,16 @@ class HealthResponse(BaseModel):
     data_loaded: bool
 
 
+class FeedbackRequest(BaseModel):
+    """Analyst feedback submission payload."""
+
+    node_id: int
+    disposition: str = Field(
+        description="One of: confirmed_illicit, false_positive, escalated"
+    )
+    analyst_note: str = ""
+
+
 # ---------------------------------------------------------------------------
 # Application state
 # ---------------------------------------------------------------------------
@@ -113,6 +130,7 @@ class AppState:
         self.rci_scores: Optional[torch.Tensor] = None
         self.community_labels: Optional[np.ndarray] = None
         self.community_stats: Optional[Dict] = None
+        self.feedback_store = FeedbackStore()
         self.loaded = False
 
 
@@ -385,6 +403,104 @@ def create_app(
             )
             for cid, stats in sorted_comms
         ]
+
+    # ── Automated SAR Generator ────────────────────────────────────
+
+    @app.get("/sar/{node_id}", tags=["Compliance"])
+    async def get_sar_draft(node_id: int) -> Dict[str, Any]:
+        """Generate an automated Suspicious Activity Report (SAR) draft."""
+        if state.probs is None or state.data is None:
+            raise HTTPException(status_code=503, detail="Model not loaded")
+        if node_id < 0 or node_id >= state.data.num_nodes:
+            raise HTTPException(status_code=404, detail=f"Node {node_id} not found")
+
+        prob = float(state.probs[node_id].item())
+        rci = float(state.rci_scores[node_id].item()) if state.rci_scores is not None else None
+        timestep = int(state.data.time_step[node_id].item())
+
+        mask = (state.data.edge_index[0] == node_id) | (state.data.edge_index[1] == node_id)
+        nb_edges = state.data.edge_index[:, mask]
+        nb_ids = {
+            int(nb_edges[0, i].item())
+            for i in range(nb_edges.size(1))
+            if int(nb_edges[0, i].item()) != node_id
+        } | {
+            int(nb_edges[1, i].item())
+            for i in range(nb_edges.size(1))
+            if int(nb_edges[1, i].item()) != node_id
+        }
+        high_risk_nbs = sum(1 for nid in nb_ids if float(state.probs[nid].item()) > 0.7)
+
+        comm_id = None
+        comm_mean = None
+        comm_size = None
+        if state.community_labels is not None and state.community_stats is not None:
+            comm_id = int(state.community_labels[node_id])
+            cstats = state.community_stats.get(comm_id)
+            if cstats:
+                comm_mean = float(cstats["mean_risk"])
+                comm_size = int(cstats["size"])
+
+        top_features = extract_top_anomalous_features(state.data.x[node_id].cpu().numpy(), top_k=5)
+        sar = generate_sar_report(
+            node_id=node_id,
+            probability=prob,
+            rci_score=rci,
+            timestep=timestep,
+            num_neighbors=len(nb_ids),
+            high_risk_neighbors=high_risk_nbs,
+            community_id=comm_id,
+            community_mean_risk=comm_mean,
+            community_size=comm_size,
+            top_features=top_features,
+        )
+        return {"sar": sar, "markdown": render_sar_markdown(sar)}
+
+    # ── PSI Feature Drift Monitoring ───────────────────────────────
+
+    @app.get("/drift/report", tags=["Monitoring"])
+    async def drift_report(
+        start_timestep: int = Query(default=35, ge=1, le=49),
+        end_timestep: int = Query(default=43, ge=1, le=49),
+    ) -> Dict[str, Any]:
+        """Compute label-free PSI feature drift vs training window (1–20)."""
+        if state.data is None:
+            raise HTTPException(status_code=503, detail="Data not loaded")
+        t_all = state.data.time_step.cpu().numpy()
+        x_all = state.data.x.cpu().numpy()
+        ref_mask = (t_all >= 1) & (t_all <= 20)
+        cur_mask = (t_all >= start_timestep) & (t_all <= end_timestep)
+        if not cur_mask.any():
+            raise HTTPException(status_code=404, detail="No nodes in requested timestep range")
+        return compute_feature_drift_report(x_all[ref_mask], x_all[cur_mask], top_k=10)
+
+    # ── Analyst Feedback Loop (HITL) ───────────────────────────────
+
+    @app.post("/feedback", tags=["Feedback"])
+    async def submit_feedback(payload: FeedbackRequest) -> Dict[str, Any]:
+        """Record an AML analyst disposition for a node."""
+        if payload.disposition not in VALID_DISPOSITIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid disposition. Choose from: {sorted(VALID_DISPOSITIONS)}",
+            )
+        prob = None
+        if state.probs is not None and 0 <= payload.node_id < state.data.num_nodes:
+            prob = round(float(state.probs[payload.node_id].item()), 6)
+        return state.feedback_store.record(
+            node_id=payload.node_id,
+            disposition=payload.disposition,
+            analyst_note=payload.analyst_note,
+            model_prob=prob,
+        )
+
+    @app.get("/feedback", tags=["Feedback"])
+    async def list_feedback(limit: int = Query(default=25, ge=1, le=200)) -> Dict[str, Any]:
+        """Return recent analyst dispositions and summary counts."""
+        return {
+            "summary": state.feedback_store.summary(),
+            "recent": state.feedback_store.list_recent(limit=limit),
+        }
 
     return app
 

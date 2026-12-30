@@ -28,10 +28,21 @@ import torch
 # ──────────────────────────────────────────────────────────────────────
 from nexusguard.data.loader import EllipticDataset
 from nexusguard.data.preprocessing import create_temporal_masks, normalize_features
+from nexusguard.explain.sar import (
+    extract_top_anomalous_features,
+    generate_sar_report,
+    render_sar_markdown,
+)
 from nexusguard.models.gat import FraudGAT
+from nexusguard.risk.drift import compute_feature_drift_report
 from nexusguard.risk.rci import RiskContagionIndex
 from nexusguard.risk.community import CommunityDetector
-from nexusguard.utils.metrics import compute_all_metrics
+from nexusguard.utils.feedback import FeedbackStore
+from nexusguard.utils.metrics import (
+    compute_alert_triage_metrics,
+    compute_all_metrics,
+    compute_cost_analysis,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -103,7 +114,7 @@ def render_sidebar():
     page = st.sidebar.radio(
         "Navigate",
         ["🏠 Overview", "🔍 Node Inspector", "📊 Risk Analysis",
-         "🏘️ Communities", "📈 Model Performance"],
+         "🏘️ Communities", "📈 Model Performance", "🛡️ Triage & Drift"],
         index=0,
     )
 
@@ -278,6 +289,56 @@ def page_node_inspector(data, probs, rci_scores):
 
         st.dataframe(pd.DataFrame(neighbour_data), use_container_width=True,
                       hide_index=True)
+
+    # Automated SAR Draft + Analyst Feedback Loop
+    st.divider()
+    st.subheader("📝 Automated SAR Draft & Analyst Review")
+    nb_ids_list = []
+    if n_neighbours > 0:
+        nb_edges = data.edge_index[:, mask]
+        nb_ids_list = sorted({
+            int(nb_edges[0, i].item()) for i in range(nb_edges.size(1)) if int(nb_edges[0, i].item()) != node_id
+        } | {
+            int(nb_edges[1, i].item()) for i in range(nb_edges.size(1)) if int(nb_edges[1, i].item()) != node_id
+        })
+    high_risk_nbs = sum(1 for nid in nb_ids_list if probs[nid].item() > 0.7)
+    top_feats = extract_top_anomalous_features(data.x[node_id].cpu().numpy(), top_k=5)
+    sar = generate_sar_report(
+        node_id=node_id,
+        probability=prob,
+        rci_score=rci,
+        timestep=timestep,
+        num_neighbors=len(nb_ids_list),
+        high_risk_neighbors=high_risk_nbs,
+        top_features=top_feats,
+    )
+    sar_md = render_sar_markdown(sar)
+
+    with st.expander("Preview SAR Narrative Draft", expanded=False):
+        st.markdown(sar_md)
+    st.download_button(
+        label="⬇️ Download SAR Draft (.md)",
+        data=sar_md,
+        file_name=f"{sar['report_id']}.md",
+        mime="text/markdown",
+    )
+
+    st.markdown("**Record Analyst Disposition (Human-in-the-Loop)**")
+    note = st.text_input("Analyst note (optional)", key=f"note_{node_id}")
+    store = FeedbackStore()
+    fb_col1, fb_col2, fb_col3 = st.columns(3)
+    with fb_col1:
+        if st.button("🔴 Confirmed Illicit", use_container_width=True):
+            store.record(node_id, "confirmed_illicit", note, round(prob, 6))
+            st.success(f"Recorded `confirmed_illicit` for node {node_id}.")
+    with fb_col2:
+        if st.button("🟢 False Positive", use_container_width=True):
+            store.record(node_id, "false_positive", note, round(prob, 6))
+            st.info(f"Recorded `false_positive` for node {node_id}.")
+    with fb_col3:
+        if st.button("🟡 Escalate", use_container_width=True):
+            store.record(node_id, "escalated", note, round(prob, 6))
+            st.warning(f"Recorded `escalated` for node {node_id}.")
 
 
 # ====================================================================
@@ -475,6 +536,83 @@ def page_model_performance(data, probs):
             st.image(str(fpath), caption=caption, use_container_width=True)
 
 
+def page_triage_and_drift(data, probs):
+    """Alert triage budgets, cost matrix, PSI drift monitor, and analyst feedback."""
+    st.title("🛡️ Alert Triage, Cost Matrix & Drift Monitor")
+    st.markdown("Production AML operational views: fixed review budgets, cost trade-offs, and label-free PSI drift.")
+    st.divider()
+
+    # Alert triage (Precision@K / Recall@K)
+    st.subheader("1. Fixed-Budget Alert Triage (Test Set)")
+    test_labeled = data.test_mask & data.labeled_mask
+    y_test = data.y[test_labeled].cpu().numpy()
+    p_test = probs[test_labeled].cpu().numpy()
+
+    triage = compute_alert_triage_metrics(y_test, p_test, k_list=(50, 100, 250, 500, 1000))
+    triage_rows = [
+        {
+            "Alert Budget (Top K)": int(v["k"]),
+            "Illicit Caught (TP)": int(v["true_positives"]),
+            "Precision@K": f"{v['precision_at_k']:.2%}",
+            "Recall@K": f"{v['recall_at_k']:.2%}",
+        }
+        for v in triage.values()
+    ]
+    st.dataframe(pd.DataFrame(triage_rows), use_container_width=True, hide_index=True)
+
+    # Interactive cost matrix
+    st.divider()
+    st.subheader("2. Operational Cost Matrix")
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        thresh = st.slider("Alert Threshold", 0.1, 0.99, 0.80, 0.01)
+    with c2:
+        fn_cost = st.number_input("Missed Fraud Cost (FN)", min_value=1.0, value=10.0, step=1.0)
+    with c3:
+        fp_cost = st.number_input("False Alarm Review Cost (FP)", min_value=0.1, value=1.0, step=0.5)
+
+    cost = compute_cost_analysis(y_test, p_test, threshold=thresh, fn_cost=fn_cost, fp_cost=fp_cost)
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("True Positives", f"{int(cost['tp']):,}")
+    m2.metric("False Positives", f"{int(cost['fp']):,}")
+    m3.metric("False Negatives", f"{int(cost['fn']):,}")
+    m4.metric("Net Cost Savings", f"{cost['cost_savings']:,.0f}")
+
+    # Label-free PSI drift report
+    st.divider()
+    st.subheader("3. Label-Free Feature Drift (PSI vs Train Timesteps 1–20)")
+    t_range = st.slider("Target Timestep Window", 21, 43, (35, 43))
+    t_all = data.time_step.cpu().numpy()
+    x_all = data.x.cpu().numpy()
+    ref_mask = (t_all >= 1) & (t_all <= 20)
+    cur_mask = (t_all >= t_range[0]) & (t_all <= t_range[1])
+    report = compute_feature_drift_report(x_all[ref_mask], x_all[cur_mask], top_k=8)
+
+    d1, d2, d3, d4 = st.columns(4)
+    d1.metric("Overall Status", report["overall_status"])
+    d2.metric("Mean PSI", f"{report['mean_psi']:.4f}")
+    d3.metric("Max PSI", f"{report['max_psi']:.4f}")
+    d4.metric("Significant Drift Features", f"{report['significant_drift_count']}/{report['n_features']}")
+    st.dataframe(pd.DataFrame(report["top_drifted_features"]), use_container_width=True, hide_index=True)
+
+    # Analyst feedback summary
+    st.divider()
+    st.subheader("4. Analyst Feedback Queue (SQLite)")
+    store = FeedbackStore()
+    summary = store.summary()
+    st.write(
+        f"**Total Logged:** {summary['total']} | "
+        f"Confirmed Illicit: {summary['confirmed_illicit']} | "
+        f"False Positive: {summary['false_positive']} | "
+        f"Escalated: {summary['escalated']}"
+    )
+    recent = store.list_recent(limit=10)
+    if recent:
+        st.dataframe(pd.DataFrame(recent), use_container_width=True, hide_index=True)
+    else:
+        st.info("No analyst feedback logged yet. Record dispositions in the Node Inspector.")
+
+
 # ====================================================================
 # MAIN
 # ====================================================================
@@ -520,6 +658,8 @@ def main() -> None:
         page_communities(data, rci_scores)
     elif page == "📈 Model Performance":
         page_model_performance(data, probs)
+    elif page == "🛡️ Triage & Drift":
+        page_triage_and_drift(data, probs)
 
 
 if __name__ == "__main__":
