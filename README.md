@@ -52,6 +52,12 @@ Interactive OpenAPI docs: `http://localhost:8000/docs`
 PYTHONPATH=src streamlit run src/nexusguard/dashboard/app.py --server.port 8501
 ```
 
+### Run with Docker
+```bash
+docker compose up --build
+```
+Starts both the FastAPI backend (`http://localhost:8000`) and Streamlit dashboard (`http://localhost:8501`) with local `data/`, `checkpoints/`, and `results/` mounted read-only. GitHub Actions CI (`.github/workflows/ci.yml`) runs syntax checks and `pytest` on every push and pull request to `main`.
+
 ---
 
 ## 📊 Dataset
