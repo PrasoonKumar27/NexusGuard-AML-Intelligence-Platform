@@ -158,6 +158,68 @@ def find_optimal_threshold(
     return best_thresh, best_f1
 
 
+def compute_alert_triage_metrics(
+    y_true: np.ndarray,
+    y_pred_proba: np.ndarray,
+    k_list: Tuple[int, ...] = (50, 100, 250, 500),
+) -> Dict[str, Dict[str, float]]:
+    """Evaluate ranking quality under a fixed analyst alert-review budget.
+
+    Returns ``Precision@K`` and ``Recall@K`` for each budget ``K`` in ``k_list``.
+    """
+    y_true = np.asarray(y_true, dtype=np.int64)
+    y_pred_proba = np.asarray(y_pred_proba, dtype=np.float64)
+    order = np.argsort(y_pred_proba)[::-1]
+    total_pos = int((y_true == 1).sum())
+
+    results: Dict[str, Dict[str, float]] = {}
+    for k in k_list:
+        k_eff = min(int(k), len(y_true))
+        if k_eff == 0:
+            continue
+        top_y = y_true[order[:k_eff]]
+        tp = int((top_y == 1).sum())
+        results[f"top_{k}"] = {
+            "k": float(k_eff),
+            "true_positives": float(tp),
+            "precision_at_k": float(tp / k_eff),
+            "recall_at_k": float(tp / total_pos) if total_pos > 0 else 0.0,
+        }
+    return results
+
+
+def compute_cost_analysis(
+    y_true: np.ndarray,
+    y_pred_proba: np.ndarray,
+    threshold: float = 0.5,
+    fn_cost: float = 10.0,
+    fp_cost: float = 1.0,
+) -> Dict[str, float]:
+    """Compute operational AML cost comparing missed fraud (FN) vs false alarms (FP)."""
+    y_true = np.asarray(y_true, dtype=np.int64)
+    y_pred = (np.asarray(y_pred_proba, dtype=np.float64) >= threshold).astype(np.int64)
+
+    tp = int(((y_pred == 1) & (y_true == 1)).sum())
+    fp = int(((y_pred == 1) & (y_true == 0)).sum())
+    fn = int(((y_pred == 0) & (y_true == 1)).sum())
+    tn = int(((y_pred == 0) & (y_true == 0)).sum())
+
+    total_cost = fp * fp_cost + fn * fn_cost
+    baseline_no_alert_cost = (tp + fn) * fn_cost
+    savings = baseline_no_alert_cost - total_cost
+
+    return {
+        "threshold": float(threshold),
+        "tp": float(tp),
+        "fp": float(fp),
+        "fn": float(fn),
+        "tn": float(tn),
+        "total_cost": float(total_cost),
+        "no_model_cost": float(baseline_no_alert_cost),
+        "cost_savings": float(savings),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Precision‑Recall curve
 # ---------------------------------------------------------------------------
