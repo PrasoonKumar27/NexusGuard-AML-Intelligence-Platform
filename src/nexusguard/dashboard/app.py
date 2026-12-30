@@ -63,10 +63,17 @@ def load_data_and_model(data_dir: str, ckpt_path: str):
     data.labeled_mask = masks["labeled_mask"]
     data.x = normalize_features(data.x, method="standard")
 
-    # Load model
-    model = FraudGAT(in_channels=data.x.size(1), hidden_channels=128, num_heads=8)
+    # Load model (infer hidden_channels and num_heads from checkpoint)
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
-    model.load_state_dict(ckpt["model_state_dict"])
+    sd = ckpt["model_state_dict"]
+    inferred_heads = int(sd["conv1.att_src"].shape[1]) if "conv1.att_src" in sd else 8
+    inferred_hidden = int(sd["conv1.bias"].shape[0]) if "conv1.bias" in sd else 64
+    model = FraudGAT(
+        in_channels=data.x.size(1),
+        hidden_channels=inferred_hidden,
+        num_heads=inferred_heads,
+    )
+    model.load_state_dict(sd)
     model.eval()
 
     with torch.no_grad():
@@ -396,27 +403,38 @@ def page_communities(data, rci_scores):
 # PAGE: MODEL PERFORMANCE
 # ====================================================================
 
+def _resolve_project_root() -> Path:
+    """Locate the NexusGuard project root directory."""
+    for base in [Path("."), Path(".."), Path("../.."),
+                 Path("/Users/prasoonkumar/.gemini/antigravity/scratch/nexusguard")]:
+        if (base / "data").exists() and (base / "checkpoints" / "gat_best.pt").exists():
+            return base
+    return Path(".")
+
+
 def page_model_performance(data, probs):
     """Model performance metrics and comparison."""
     st.title("📈 Model Performance")
-    st.markdown("Comprehensive evaluation across all models trained in Phase 1.")
+    st.markdown("Comprehensive evaluation across all models (MLP, GCN, GAT).")
     st.divider()
 
+    root = _resolve_project_root()
+    fig_dir = root / "results" / "figures"
+
     # Load comparison CSV if available
-    comp_path = Path("results/figures/03_model_comparison.csv")
+    comp_path = fig_dir / "03_model_comparison.csv"
     if comp_path.exists():
         df = pd.read_csv(comp_path, index_col=0)
-        st.subheader("Model Comparison — MLP vs GCN vs GAT")
+        st.subheader("Model Comparison — MLP vs GCN vs GAT (t=0.5)")
         st.dataframe(df, use_container_width=True)
     else:
-        # Hardcoded from training results
-        st.subheader("Model Comparison — MLP vs GCN vs GAT")
+        st.subheader("Model Comparison — MLP vs GCN vs GAT (t=0.5)")
         df = pd.DataFrame({
-            "AUC-ROC": [0.8533, 0.7733, 0.7813],
-            "AUC-PR": [0.5233, 0.3028, 0.3920],
-            "F1 (Illicit)": [0.0077, 0.2845, 0.2785],
-            "Precision": [0.4706, 0.1732, 0.1688],
-            "Recall": [0.0039, 0.7964, 0.7969],
+            "AUC-ROC": [0.8026, 0.8219, 0.8048],
+            "AUC-PR": [0.5172, 0.5058, 0.4501],
+            "F1 (Illicit)": [0.2831, 0.4004, 0.2940],
+            "Precision": [0.1713, 0.2692, 0.1802],
+            "Recall": [0.8158, 0.7814, 0.7974],
         }, index=["MLP", "GCN", "GAT"])
         st.dataframe(df, use_container_width=True)
 
@@ -425,27 +443,30 @@ def page_model_performance(data, probs):
     # Key insights
     st.subheader("Key Insights")
     st.markdown("""
-    - **MLP** has the best AUC-PR (0.52) but is operationally useless — it only predicts
-      17 out of 17K test nodes as illicit (F1 = 0.008).
-    - **GCN** catches **80% of illicit transactions** (Recall = 0.80), confirming that
-      graph structure provides critical signal for fraud detection.
-    - **GAT** improves AUC-PR over GCN by **+29%** (0.39 vs 0.30) through attention-based
-      neighbour weighting, with identical recall.
-    - **RCI** adds marginal improvement to F1 but its real value is in **community-level
-      risk aggregation** for investigator prioritisation.
+    - **MLP (4-layer + BatchNorm)** is a strong tabular baseline: **AUC-ROC 0.803**,
+      **AUC-PR 0.517**, and **F1 0.579** at its optimal validation threshold.
+    - **GCN (3-layer + skip & residual connections)** achieves the best **AUC-ROC (0.822)**
+      and best default-threshold **F1 (0.400)**, beating the MLP by combining rich local
+      features with graph neighborhood structure.
+    - **GAT (2-layer + skip connection, hidden=64, dropout=0.6)** reaches **AUC-ROC 0.805**
+      and **79.7% recall**; simpler aggregations (GCN) generalize slightly better on the
+      sparse Elliptic temporal shift.
+    - **Class weighting & calibration**: Switching from raw `pos_weight` (9.67) to
+      `sqrt(pos_weight)` (3.11) and sweeping the PR curve for the optimal threshold
+      significantly reduced false positives across all models.
     """)
 
     # Display saved figures if available
     st.divider()
     st.subheader("Training Curves & Visualisations")
 
-    fig_dir = Path("results/figures")
     figures = [
         ("03_pr_curves.png", "Precision-Recall Curves — All Models"),
         ("03_roc_curves.png", "ROC Curves — All Models"),
         ("03_gat_confusion_matrix.png", "GAT Confusion Matrix"),
         ("04_rci_distribution.png", "RCI Score Distribution"),
         ("04_community_graph.png", "Community Detection — Timestep 1"),
+        ("06_temporal_drift.png", "Temporal Performance & Concept Drift (Timesteps 26–43)"),
     ]
 
     for fname, caption in figures:

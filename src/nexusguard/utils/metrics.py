@@ -86,17 +86,13 @@ def compute_all_metrics(
     y_pred = (y_pred_proba >= threshold).astype(np.int64)
 
     # Probability‑based metrics require both classes present
-    try:
-        auc_roc = float(roc_auc_score(y_true, y_pred_proba))
-    except ValueError:
-        logger.warning("ROC‑AUC undefined (only one class present). Setting to 0.0.")
+    if len(unique_labels) < 2:
+        logger.warning("ROC‑AUC and AP undefined (only one class present). Setting to 0.0.")
         auc_roc = 0.0
-
-    try:
-        auc_pr = float(average_precision_score(y_true, y_pred_proba))
-    except ValueError:
-        logger.warning("AP undefined (only one class present). Setting to 0.0.")
         auc_pr = 0.0
+    else:
+        auc_roc = float(roc_auc_score(y_true, y_pred_proba))
+        auc_pr = float(average_precision_score(y_true, y_pred_proba))
 
     metrics: Dict[str, float] = {
         "auc_roc": auc_roc,

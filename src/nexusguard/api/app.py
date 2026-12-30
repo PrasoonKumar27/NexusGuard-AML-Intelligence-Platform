@@ -170,16 +170,19 @@ def create_app(
 
             state.data = data
 
-            # Load model
+            # Load model (infer hidden_channels and num_heads from checkpoint)
             ckpt_file = Path(checkpoint_path)
             if ckpt_file.exists():
+                ckpt = torch.load(str(ckpt_file), map_location="cpu", weights_only=True)
+                sd = ckpt["model_state_dict"]
+                inferred_heads = int(sd["conv1.att_src"].shape[1]) if "conv1.att_src" in sd else 8
+                inferred_hidden = int(sd["conv1.bias"].shape[0]) if "conv1.bias" in sd else 64
                 model = FraudGAT(
                     in_channels=data.x.size(1),
-                    hidden_channels=128,
-                    num_heads=8,
+                    hidden_channels=inferred_hidden,
+                    num_heads=inferred_heads,
                 )
-                ckpt = torch.load(str(ckpt_file), map_location="cpu", weights_only=True)
-                model.load_state_dict(ckpt["model_state_dict"])
+                model.load_state_dict(sd)
                 model.eval()
                 state.model = model
 

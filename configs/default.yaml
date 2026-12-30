@@ -6,13 +6,13 @@ data:
 
 model:
   type: 'gat'  # mlp, gcn, gat
-  hidden_dim: 128
+  hidden_dim: 64
   num_heads: 8
-  dropout: 0.5
+  dropout: 0.6
   learning_rate: 0.001
   weight_decay: 0.0005
   epochs: 200
-  early_stopping_patience: 20
+  early_stopping_patience: 30
 
 risk:
   rci_alpha: 0.6
