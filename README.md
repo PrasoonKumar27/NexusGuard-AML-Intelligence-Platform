@@ -12,7 +12,8 @@ The end-to-end pipeline consists of:
 3. **Risk Contagion Index & Communities** (`notebooks/04_risk.py`) — Propagate predicted fraud risk through graph neighborhoods and detect high-risk clusters via Louvain
 4. **Explainability** (`notebooks/05_explainer.py`) — GNNExplainer node/edge importance and GAT attention-weight analysis
 5. **Temporal Drift Analysis** (`notebooks/06_temporal.py`) — Per-timestep evaluation across held-out timesteps 26–43
-6. **Serving & Monitoring** (`src/nexusguard/api/`, `src/nexusguard/dashboard/`) — FastAPI REST API and Streamlit dashboard
+6. **Ensemble, Alert Triage & PSI Drift** (`notebooks/07_ensemble.py`) — Validation-tuned `MLP + GCN` probability blend, fixed-budget `Precision@K`, cost-matrix savings, and label-free PSI feature-drift monitoring
+7. **Compliance, Feedback & Serving** (`src/nexusguard/explain/sar.py`, `src/nexusguard/utils/feedback.py`, `src/nexusguard/api/`, `src/nexusguard/dashboard/`) — Automated SAR draft generator, SQLite human-in-the-loop analyst feedback loop, FastAPI REST API, and Streamlit dashboard
 
 ---
 
@@ -34,6 +35,7 @@ PYTHONPATH=src python notebooks/03_gat.py        # Train GAT & ablations
 PYTHONPATH=src python notebooks/04_risk.py       # RCI & Louvain communities
 PYTHONPATH=src python notebooks/05_explainer.py  # GNNExplainer analysis
 PYTHONPATH=src python notebooks/06_temporal.py   # Temporal drift evaluation
+PYTHONPATH=src python notebooks/07_ensemble.py   # Ensemble, alert triage & PSI drift
 ```
 
 ### Run tests
@@ -78,13 +80,17 @@ Place dataset files (`elliptic_txs_features.csv`, `elliptic_txs_edgelist.csv`, `
 
 Evaluated on the held-out temporal test set (timesteps **26–43**). Full breakdown, optimal-threshold results, and temporal concept-drift analysis are in [`results/RESULTS.md`](results/RESULTS.md).
 
-| Model | AUC-ROC | AUC-PR | F1 (`t=0.50`) | F1 (`t*` opt) | Precision (`t*`) | Recall (`t*`) |
-|-------|---------|--------|---------------|---------------|------------------|---------------|
-| MLP   | 0.8026  | **0.5172** | 0.2831    | **0.5791**    | **0.5051**       | 0.6786        |
-| GCN   | **0.8219** | 0.5058  | **0.4004**    | 0.4839        | 0.3566           | **0.7523**    |
-| GAT   | 0.8048  | 0.4501  | 0.2940        | 0.3900        | 0.2644           | 0.7431        |
+| Model | AUC-ROC | AUC-PR | F1 (`t*` opt) | Precision (`t*`) | Recall (`t*`) | P@500 | Cost Savings |
+|-------|---------|--------|---------------|------------------|---------------|-------|--------------|
+| MLP   | 0.8026  | 0.5172 | 0.5791        | 0.5051           | 0.6786        | 67.0% | 12,628       |
+| GCN   | **0.8219** | 0.5058 | 0.4839     | 0.3566           | **0.7523**    | 57.0% | 12,720       |
+| GAT   | 0.8048  | 0.4501 | 0.3900        | 0.2644           | 0.7431        | 65.0% | 11,064       |
+| **Ensemble (MLP+GCN)** | 0.8092 | **0.5663** | **0.6491** | **0.6296** | 0.6699 | **74.2%** | **13,007** |
 
-**Key takeaway**: Skip connections from raw input features allow the 3-layer **GCN** to beat the MLP on overall test **AUC-ROC (0.8219 vs 0.8026)** and maintain stronger ranking stability under late-window temporal drift (timesteps 35–43 mean AUC-ROC **0.875 vs 0.838**).
+**Key takeaways**:
+- **Validation-tuned ensemble (`0.05·GCN + 0.95·MLP`)** beats every single model on **AUC-PR (`0.5663`, +9.5%)**, **F1 (`0.6491`, +0.070)**, **Precision@500 (`74.2%`)**, and **operational cost savings (`13,007`)** (with `FN=10, FP=1`).
+- **Graph skip connections** let the 3-layer **GCN** achieve the highest overall **AUC-ROC (`0.8219`)** and better late-window temporal ranking stability (timesteps `35–43` mean AUC-ROC **`0.875` vs `0.838`** for MLP).
+- **Label-free PSI drift monitor** detects severe distribution shift on timesteps `35–43` vs `1–20` (**`SIGNIFICANT_DRIFT`**, mean PSI **`0.9047`**, `92/166` features drifted) before ground-truth labels even arrive.
 
 ---
 
